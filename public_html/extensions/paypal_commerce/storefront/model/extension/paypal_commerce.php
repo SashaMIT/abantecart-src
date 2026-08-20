@@ -434,4 +434,183 @@ class ModelExtensionPaypalCommerce extends Model
         $response = $this->paypal->execute($request);
         return $response->result;
     }
+
+    /**
+     * Verify a PayPal webhook with POST /v1/notifications/verify-webhook-signature.
+     * Fail-closed when headers, webhook id, or verification_status are missing.
+     *
+     * @param string $rawBody
+     * @param array $headers
+     * @param string $eventName
+     *
+     * @return bool
+     */
+    public function verifyWebhookSignature($rawBody, array $headers, $eventName)
+    {
+        $webhookEvent = json_decode($rawBody);
+        if (!is_object($webhookEvent)) {
+            $this->log->write(__FILE__ . '::' . __METHOD__ . ' Webhook body is not JSON.');
+            return false;
+        }
+
+        $webhookId = $this->getWebhookIdForEvent($eventName);
+        if ($webhookId === '') {
+            $this->log->write(
+                __FILE__ . '::' . __METHOD__ . ' No PayPal webhook id for event ' . $eventName
+            );
+            return false;
+        }
+
+        $accessToken = $this->fetchPaypalAccessToken();
+        if ($accessToken === '') {
+            $this->log->write(__FILE__ . '::' . __METHOD__ . ' Empty access token.');
+            return false;
+        }
+
+        $payload = [
+            'auth_algo'         => $headers['auth_algo'],
+            'cert_url'          => $headers['cert_url'],
+            'transmission_id'   => $headers['transmission_id'],
+            'transmission_sig'  => $headers['transmission_sig'],
+            'transmission_time' => $headers['transmission_time'],
+            'webhook_id'        => $webhookId,
+            'webhook_event'     => $webhookEvent,
+        ];
+        $decoded = $this->paypalRestJson(
+            'POST',
+            '/v1/notifications/verify-webhook-signature',
+            $accessToken,
+            $payload
+        );
+        if ($decoded === null) {
+            return false;
+        }
+        $status = is_array($decoded) ? (string)($decoded['verification_status'] ?? '') : '';
+        if (!paypalCommerceWebhookVerificationIsSuccess($status)) {
+            $this->log->write(
+                __FILE__ . '::' . __METHOD__ . ' PayPal rejected webhook signature: ' . $status
+            );
+            return false;
+        }
+        return true;
+    }
+
+    /**
+     * @param string $eventName
+     *
+     * @return string webhook id or empty string
+     */
+    public function getWebhookIdForEvent($eventName)
+    {
+        if ($eventName === '') {
+            return '';
+        }
+
+        $accessToken = $this->fetchPaypalAccessToken();
+        if ($accessToken === '') {
+            return '';
+        }
+
+        $decoded = $this->paypalRestJson('GET', '/v1/notifications/webhooks', $accessToken, null);
+        if ($decoded === null || empty($decoded['webhooks']) || !is_array($decoded['webhooks'])) {
+            return '';
+        }
+
+        foreach ($decoded['webhooks'] as $wh) {
+            if (!is_array($wh) || empty($wh['event_types']) || !is_array($wh['event_types'])) {
+                continue;
+            }
+            foreach ($wh['event_types'] as $eventType) {
+                $name = $eventType['name'] ?? null;
+                if (is_string($name) && $name === $eventName && !empty($wh['id'])) {
+                    return (string)$wh['id'];
+                }
+            }
+        }
+        return '';
+    }
+
+    /**
+     * @return string
+     */
+    protected function fetchPaypalAccessToken()
+    {
+        $env = $this->paypal->environment;
+        $basic = $env->authorizationString();
+        $url = rtrim($env->baseUrl(), '/') . '/v1/oauth2/token';
+        $ch = curl_init($url);
+        if ($ch === false) {
+            return '';
+        }
+        curl_setopt_array($ch, [
+            CURLOPT_RETURNTRANSFER => true,
+            CURLOPT_POST           => true,
+            CURLOPT_HTTPHEADER     => [
+                'Authorization: Basic ' . $basic,
+                'Content-Type: application/x-www-form-urlencoded',
+                'Accept: application/json',
+            ],
+            CURLOPT_POSTFIELDS     => 'grant_type=client_credentials',
+            CURLOPT_TIMEOUT        => 30,
+        ]);
+        $raw = curl_exec($ch);
+        $httpCode = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE);
+        curl_close($ch);
+        if (!is_string($raw) || $raw === '' || $httpCode < 200 || $httpCode >= 300) {
+            return '';
+        }
+        $decoded = json_decode($raw, true);
+        $token = is_array($decoded) ? (string)($decoded['access_token'] ?? '') : '';
+        return $token;
+    }
+
+    /**
+     * @param string $method
+     * @param string $path
+     * @param string $accessToken
+     * @param array|null $payload
+     *
+     * @return array|null
+     */
+    protected function paypalRestJson($method, $path, $accessToken, $payload)
+    {
+        $url = rtrim($this->paypal->environment->baseUrl(), '/') . $path;
+        $ch = curl_init($url);
+        if ($ch === false) {
+            return null;
+        }
+        $headers = [
+            'Authorization: Bearer ' . $accessToken,
+            'Content-Type: application/json',
+            'Accept: application/json',
+        ];
+        $opts = [
+            CURLOPT_RETURNTRANSFER => true,
+            CURLOPT_CUSTOMREQUEST  => $method,
+            CURLOPT_HTTPHEADER     => $headers,
+            CURLOPT_TIMEOUT        => 30,
+        ];
+        if ($payload !== null) {
+            $bodyJson = json_encode($payload, JSON_UNESCAPED_SLASHES);
+            if (!is_string($bodyJson) || $bodyJson === '') {
+                curl_close($ch);
+                return null;
+            }
+            $opts[CURLOPT_POSTFIELDS] = $bodyJson;
+        }
+        curl_setopt_array($ch, $opts);
+        $raw = curl_exec($ch);
+        $httpCode = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE);
+        $curlErr = (string)curl_error($ch);
+        curl_close($ch);
+        if ($curlErr !== '' || !is_string($raw) || $raw === '' || $httpCode < 200 || $httpCode >= 300) {
+            $this->log->write(
+                __FILE__ . '::' . __METHOD__ . ' ' . $method . ' ' . $path
+                . ' failed. HTTP ' . $httpCode . ' ' . $curlErr . ' ' . (is_string($raw) ? $raw : '')
+            );
+            return null;
+        }
+        $decoded = json_decode($raw, true);
+        return is_array($decoded) ? $decoded : null;
+    }
 }

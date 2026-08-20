@@ -55,3 +55,40 @@ function getNonce($uniqueID, $urlencoded = true)
 
     return $uniqueID;
 }
+
+/**
+ * Pull PayPal webhook transmission headers from a PHP $_SERVER-style array.
+ * Missing or blank required headers return null (fail-closed).
+ *
+ * @param array $server
+ *
+ * @return array{auth_algo:string,cert_url:string,transmission_id:string,transmission_sig:string,transmission_time:string}|null
+ */
+function paypalCommerceExtractWebhookHeaders(array $server)
+{
+    $headers = [
+        'auth_algo'         => trim((string)($server['HTTP_PAYPAL_AUTH_ALGO'] ?? '')),
+        'cert_url'          => trim((string)($server['HTTP_PAYPAL_CERT_URL'] ?? '')),
+        'transmission_id'   => trim((string)($server['HTTP_PAYPAL_TRANSMISSION_ID'] ?? '')),
+        'transmission_sig'  => trim((string)($server['HTTP_PAYPAL_TRANSMISSION_SIG'] ?? '')),
+        'transmission_time' => trim((string)($server['HTTP_PAYPAL_TRANSMISSION_TIME'] ?? '')),
+    ];
+    foreach ($headers as $value) {
+        if ($value === '') {
+            return null;
+        }
+    }
+    return $headers;
+}
+
+/**
+ * PayPal verify-webhook-signature returns SUCCESS or FAILURE.
+ *
+ * @param string $status
+ *
+ * @return bool
+ */
+function paypalCommerceWebhookVerificationIsSuccess($status)
+{
+    return strtoupper(trim((string)$status)) === 'SUCCESS';
+}
